@@ -1,0 +1,713 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ford F-150 viewer</title>
+<link rel="icon" href="data:,">
+<style>
+  :root { color-scheme: dark; --ink: #eef1f4; --dim: #a9b2bc; --line: #ffffff24; --panel: #14181dd9; --on: #2f6fd0; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; overflow: hidden; background: #20262d; color: var(--ink); font: 14px/1.4 system-ui, sans-serif; }
+  canvas { position: fixed; inset: 0; width: 100%; height: 100%; display: block; touch-action: none; cursor: grab; }
+  canvas:active { cursor: grabbing; }
+  #bar { position: fixed; left: 50%; bottom: 14px; transform: translateX(-50%); display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; width: max-content; max-width: calc(100vw - 20px); }
+  .group { display: flex; flex-wrap: wrap; background: var(--panel); border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
+  button { appearance: none; border: 0; background: none; color: var(--ink); font: inherit; padding: 8px 12px; cursor: pointer; white-space: nowrap; }
+  button + button { border-left: 1px solid var(--line); }
+  button:hover { background: #ffffff1a; }
+  button:focus-visible { outline: 2px solid #8db8ff; outline-offset: -3px; }
+  button[aria-pressed="true"] { background: var(--on); color: #fff; }
+  .photo { position: fixed; inset: 0; width: 100%; height: 100%; opacity: 0; pointer-events: none; transition: opacity 0.45s; }
+  .photo.on { opacity: 1; }
+  .photo.cut { transition: none; }
+  #live { position: fixed; right: 14px; top: 12px; padding: 3px 10px; border-radius: 9px; background: var(--panel); border: 1px solid var(--line); color: var(--ink); font-size: 12px; pointer-events: none; }
+  #live:empty { display: none; }
+  @media (prefers-reduced-motion: reduce) { .photo { transition: none; } }
+  #part { position: fixed; left: 14px; top: 12px; color: var(--dim); max-width: calc(100vw - 28px); text-shadow: 0 1px 3px #000; pointer-events: none; }
+  #part b { color: var(--ink); font-weight: 600; }
+  #load { position: fixed; inset: 0; display: grid; place-content: center; text-align: center; pointer-events: none; }
+  #load.done { display: none; }
+</style>
+<script type="importmap">{ "imports": { "three": "./three/three.module.js", "three/addons/": "./three/addons/" } }</script>
+</head>
+<body>
+<canvas id="view" aria-label="3D model of a Ford F-150. Drag to orbit, scroll to zoom."></canvas>
+<img class="photo" id="photo" alt="">
+<div id="live" role="status"></div>
+<div id="part">Drag to orbit, scroll to zoom, right-drag to pan. Click a part for its name, double-click to centre on it.</div>
+<div id="load" role="status">Loading the truck…</div>
+<div id="bar">
+  <div class="group" id="views" role="group" aria-label="Views"></div>
+  <div class="group" id="body" role="group" aria-label="Bodywork">
+    <button data-mode="solid" aria-pressed="true">Body on</button>
+    <button data-mode="roof" aria-pressed="false">Roof off</button>
+    <button data-mode="ghost" aria-pressed="false">See-through</button>
+    <button data-mode="off" aria-pressed="false">Body off</button>
+  </div>
+  <div class="group" id="place" role="group" aria-label="Setting">
+    <button data-place="studio" aria-pressed="true">Studio</button>
+    <button data-place="road" aria-pressed="false">Road</button>
+    <button data-place="behind" aria-pressed="false">Sun behind</button>
+  </div>
+  <div class="group"><button id="shoot" aria-pressed="false">Live render</button></div>
+  <div class="group" id="signal" role="group" aria-label="Turn signals">
+    <button data-signal="left" aria-pressed="false">Left signal</button>
+    <button data-signal="both" aria-pressed="false">Hazards</button>
+    <button data-signal="right" aria-pressed="false">Right signal</button>
+  </div>
+  <div class="group"><button id="lamps" aria-pressed="false">Lights</button><button id="wire" aria-pressed="false">Wireframe</button><button id="spin" aria-pressed="false">Turntable</button></div>
+</div>
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { GLTFLoader } from "three/addons/loaders/GLTFLoader.js";
+import { RoomEnvironment } from "three/addons/environments/RoomEnvironment.js";
+
+const $ = (s) => document.querySelector(s);
+const canvas = $("#view"), note = $("#part"), loadBox = $("#load");
+// the road uses the same film curve as the Blender renders (AgX), with a little more contrast
+THREE.ShaderChunk.tonemapping_pars_fragment = THREE.ShaderChunk.tonemapping_pars_fragment.replace(
+  "vec3 CustomToneMapping( vec3 color ) { return color; }",
+  "vec3 CustomToneMapping( vec3 color ) { vec3 c = pow( AgXToneMapping( color ), vec3( 1.22 ) ) * 1.08; float l = dot( c, vec3( 0.2126, 0.7152, 0.0722 ) ); return saturate( l + ( c - l ) * 1.12 ); }");
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 1.05;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.autoUpdate = false;      // shadows are drawn again only when parts change or the wheels have turned
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0x2a3139);
+const pmrem = new THREE.PMREMGenerator(renderer);
+scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.03).texture;
+scene.environmentIntensity = 0.75;
+
+const sun = new THREE.DirectionalLight(0xfff4e6, 2.2);
+sun.position.set(-3.5, 7, -4);
+sun.castShadow = true;
+sun.shadow.mapSize.set(4096, 4096);
+Object.assign(sun.shadow.camera, { left: -4.5, right: 4.5, top: 4.5, bottom: -4.5, near: 1, far: 16 });
+sun.shadow.bias = -0.0004;
+sun.shadow.normalBias = 0.022;
+const below = new THREE.DirectionalLight(0xdfe9ff, 1.3);       // lights the running gear when you look from underneath
+below.position.set(1.5, -6, -2);
+scene.add(sun, below);
+
+const ground = new THREE.Mesh(new THREE.CircleGeometry(14, 64), new THREE.ShadowMaterial({ opacity: 0.45 }));
+ground.rotation.x = -Math.PI / 2;                              // one-sided: it vanishes when seen from below
+ground.receiveShadow = true;
+scene.add(ground);
+
+const camera = new THREE.PerspectiveCamera(32, 1, 0.08, 220);
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.09;
+controls.minDistance = 0.35;
+controls.maxDistance = 22;
+controls.zoomToCursor = true;
+controls.autoRotateSpeed = 1.2;
+
+// model axes after export: x = towards the tail, y = up, z = driver side
+const MID = 2.95;
+const VIEWS = {
+  Front: [[-7.6, 1.9, -5.6], [0, 0.85, 0]], Side: [[0, 1.4, -11], [0, 0.9, 0]], Rear: [[8, 2.2, 5.6], [0, 0.85, 0]],
+  Interior: [[0.18, 1.60, -0.08], [-0.75, 1.12, 0.10], 62], Top: [[-0.02, 12, 0], [0, 0.8, 0]], Underneath: [[0, -10, -2.5], [0, 0.45, 0]],
+  "Rear axle": [[3.9, -1.35, -2.3], [1.75, 0.5, -0.05]], "Front axle": [[-3.6, -1.15, -2.2], [-1.95, 0.5, 0]],
+};
+let dirty = 3, tween = null;
+// zooming rolls the truck: in goes forwards, out goes back. The truck keeps its place and the road slides under it, so nothing you zoom in on drifts away
+const TYRE = 0.419, PER_ZOOM = 1.1, FURTHEST = 2.5, wheels = [], calm = matchMedia("(prefers-reduced-motion: reduce)");
+let roll = 0, rollTo = 0, zoomed = false, apart = 0;
+function setRoll(m) {
+  roll = m;
+  for (const w of wheels) w.quaternion.setFromAxisAngle(new THREE.Vector3(0, 0, 1), m / TYRE).multiply(w.userData.rest);
+  if (road) road.uniforms.roll.value = m;
+  redraw();
+}
+const redraw = (n = 3) => { dirty = Math.max(dirty, n); stir(); };
+function go(name, quick) {
+  const [p, t] = VIEWS[name].slice(0, 2).map((v) => new THREE.Vector3(...v));
+  const lens = VIEWS[name][2] ? Math.min(88, VIEWS[name][2] * Math.max(1, 1.1 / camera.aspect)) : 32;
+  const wide = name === "Interior" ? 1 : Math.max(0.84, 1.36 / camera.aspect);              // step back in narrow windows
+  p.sub(t).multiplyScalar(wide).add(t);
+  quick ||= calm.matches;
+  rollTo = 0;
+  const from = new THREE.Spherical().setFromVector3(camera.position.clone().sub(controls.target));
+  const to = new THREE.Spherical().setFromVector3(p.clone().sub(t));
+  to.theta = from.theta + Math.atan2(Math.sin(to.theta - from.theta), Math.cos(to.theta - from.theta));
+  tween = { from, to, t0: controls.target.clone(), t1: t, f0: camera.fov, f1: lens, start: performance.now(), ms: quick ? 0 : 750 };
+}
+for (const name of Object.keys(VIEWS)) {
+  const b = document.createElement("button");
+  b.textContent = name;
+  b.onclick = () => { setSpin(false); go(name); };
+  $("#views").append(b);
+}
+
+// ---- settings: the studio, or the road from the Blender renders (Poly Haven "Goegap Road", CC0)
+// road.jpg holds the whole dome, brightness L stored as (L / (L + 1)) ^ (1 / 2.2). Its sun is dimmed there and is the lamp below instead.
+const SUN = { colour: [13.11, 7.716, 2.906], height: 6.22, heading: -36.23 };       // measured from the original dome
+const FROM_SKY = [0.627, 0.917, 1.374], FROM_SUN = [1.420, 0.836, 0.315];             // light on level ground, from each
+const PLACES = { road: { turn: -172.5, exposure: 1.27 }, behind: { turn: 7.5, exposure: 1.0 } };
+const studio = { env: scene.environment, back: scene.background, sun: sun.position.clone(), colour: sun.color.clone() };
+const RAD = Math.PI / 180;
+let place = "studio", road = null;
+// the dome was shot from 1.25 m above the road, SLIDE metres from the middle of the truck, on the side you look from: seen from
+// near where they were photographed, the bushes keep their shape. Going round to the other end fades to the other spot.
+const HIGH = 1.25, SLIDE = 5, BANK = 0.7;
+let slide = -SLIDE, fade = 1, layby = 0;                       // layby: how much the road widens towards you, with the sign of your side
+
+function shell() {                                             // flat ground that curves up into the sky, seen from inside only
+  const flat = 34, far = 80, rows = [];
+  for (const r of [0, 2, 4, 7, 11, 16, 22, 28, flat]) rows.push([r, 0]);
+  for (let k = 1; k <= 14; k++) { const a = k / 14 * Math.PI / 2; rows.push([flat + (far - flat) * Math.sin(a), (far - flat) * (1 - Math.cos(a))]); }
+  for (let k = 1; k <= 14; k++) { const a = k / 14 * Math.PI / 2; rows.push([far * Math.cos(a), far - flat + far * Math.sin(a)]); }
+  return surface(rows, (y) => y);
+}
+function verges() {                                            // low banks beside the road, for the bushes to land on; hidden just under the road itself
+  const rows = [], k = HIGH / 1.6;
+  for (let r = 2; r < 43; r += r < 14 ? 0.4 : 1.5) rows.push([r, 0]);
+  return surface(rows, (y, z) => { const d = Math.abs(z) - 3.2 * k; return d > 0 ? BANK * (1 - Math.exp(-((d / (4 * k)) ** 1.5))) : -0.02; });
+}
+function surface(rows, height) {
+  const n = 160, pos = [], idx = [];
+  for (const [r, y] of rows) for (let i = 0; i <= n; i++) {
+    const x = r * Math.cos(i / n * 2 * Math.PI), z = r * Math.sin(i / n * 2 * Math.PI);
+    pos.push(x, height(y, z), z);
+  }
+  for (let k = 0; k + 1 < rows.length; k++) for (let i = 0; i < n; i++) {
+    const a = k * (n + 1) + i, b = a + n + 1;
+    idx.push(a, a + 1, b, a + 1, b + 1, b);
+  }
+  const g = new THREE.BufferGeometry();
+  g.setAttribute("position", new THREE.Float32BufferAttribute(pos, 3));
+  g.setIndex(idx);
+  g.computeVertexNormals();
+  return g;
+}
+
+async function loadRoad() {
+  const file = await fetch("./road.jpg");
+  if (!file.ok) throw new Error("road.jpg: " + file.status);
+  const blob = await file.blob(), plain = { colorSpaceConversion: "none", premultiplyAlpha: "none" };
+  const [full, small] = await Promise.all([createImageBitmap(blob, { ...plain, imageOrientation: "flipY" }),
+    createImageBitmap(blob, { ...plain, resizeWidth: 4096, resizeHeight: 2048, resizeQuality: "high" })]);
+  const pic = new THREE.Texture(full);
+  pic.flipY = false;
+  pic.generateMipmaps = false;
+  pic.minFilter = THREE.LinearFilter;
+  pic.wrapS = THREE.RepeatWrapping;
+  pic.needsUpdate = true;
+  // the light: decode to real brightness, turned to suit each setting
+  const w = small.width, hgt = small.height, c = new OffscreenCanvas(w, hgt).getContext("2d", { willReadFrequently: true });
+  c.drawImage(small, 0, 0);
+  const src = c.getImageData(0, 0, w, hgt).data, lut = new Uint16Array(256), one = THREE.DataUtils.toHalfFloat(1);
+  for (let i = 0; i < 256; i++) { const x = Math.min(0.9545, (i / 255) ** 2.2); lut[i] = THREE.DataUtils.toHalfFloat(x / (1 - x)); }
+  const env = {};
+  for (const [name, { turn }] of Object.entries(PLACES)) {
+    const out = new Uint16Array(w * hgt * 4), roll = Math.round((-turn / 360 + 2) * w);
+    for (let y = 0; y < hgt; y++) for (let x = 0; x < w; x++) {
+      const a = ((hgt - 1 - y) * w + x) * 4, b = (y * w + (x + roll) % w) * 4;
+      out[a] = lut[src[b]]; out[a + 1] = lut[src[b + 1]]; out[a + 2] = lut[src[b + 2]]; out[a + 3] = one;
+    }
+    const t = new THREE.DataTexture(out, w, hgt, THREE.RGBAFormat, THREE.HalfFloatType);
+    t.mapping = THREE.EquirectangularReflectionMapping;
+    t.minFilter = t.magFilter = THREE.LinearFilter;
+    t.needsUpdate = true;
+    env[name] = pmrem.fromEquirectangular(t).texture;
+    t.dispose();
+  }
+  small.close();
+  const share = FROM_SKY.map((s, i) => s / (s + FROM_SUN[i]));
+  const uniforms = { pic: { value: pic }, turn: { value: 0 }, roll: { value: roll }, slide: { value: slide }, fade: { value: 1 }, layby: { value: layby }, beam: { value: lamps ? 1 : 0 }, skyShare: { value: new THREE.Vector3(...share) } };
+  const mat = new THREE.ShadowMaterial();
+  mat.transparent = false;
+  mat.onBeforeCompile = (s) => {
+    Object.assign(s.uniforms, uniforms);
+    s.vertexShader = s.vertexShader.replace("void main() {", "varying vec3 vRoad;\nvoid main() {\n vRoad = ( modelMatrix * vec4( position, 1.0 ) ).xyz;");
+    s.fragmentShader = s.fragmentShader.replace("void main() {", `uniform sampler2D pic; uniform float turn; uniform float roll; uniform float slide; uniform float fade; uniform float layby; uniform float beam; uniform vec3 skyShare; varying vec3 vRoad;
+vec3 dome( vec3 p, float x ) {                                         // what the dome shows at p, when shot from above the point x
+  vec3 d = normalize( p - vec3( x, ${HIGH.toFixed(3)}, 0.0 ) );
+  vec2 at = vec2( 0.5 - ( atan( - d.z, d.x ) + turn ) / 6.2831853, 0.5 + asin( clamp( d.y, -1.0, 1.0 ) ) / 3.14159265 );
+  vec3 e = pow( texture2D( pic, at ).rgb, vec3( 2.2 ) );
+  return e / max( 1.0 - e, 0.004 );
+}
+float lamp( vec3 from, vec3 aim, float power, float edge ) {          // light on level ground from one lamp
+  vec3 v = vRoad - from; float r = length( v );
+  float cone = smoothstep( edge, 1.0, dot( v / r, normalize( aim - from ) ) );
+  return power * cone * ( from.y / r ) / ( r * r );
+}
+void main() {`).replace(/gl_FragColor = vec4\( color, opacity \* \( 1\.0 - getShadowMask\(\) \) \);/, `
+  vec3 L = dome( vRoad, roll + slide );
+  if ( fade < 1.0 ) L = mix( dome( vRoad, roll - slide ), L, fade );
+  float side = layby < 0.0 ? -1.0 : 1.0, q = vRoad.z * side;
+  float share = abs( layby ) * smoothstep( 1.9, 2.6, q ) * ( 1.0 - smoothstep( 15.0, 24.0, length( vRoad.xz ) ) );
+  if ( share > 0.0 && vRoad.y < 1.0 ) {                                // seen from off the road, asphalt carries on towards you: the road folded back and forth
+    float f = abs( fract( ( q - 2.2 ) / 8.8 ) * 8.8 - 4.4 ) - 2.2;
+    vec3 p = vec3( vRoad.x, 0.0, f * side ), M = dome( p, roll + slide );
+    if ( fade < 1.0 ) M = mix( dome( p, roll - slide ), M, fade );
+    L = mix( L, M, share );
+  }
+  if ( vRoad.y < 1.0 ) {                                              // on the ground: the truck blocks the sun, and some of the sky close by
+    float gap = length( max( abs( vRoad.xz ) - vec2( 2.55, 0.62 ), 0.0 ) );
+    float open = mix( 0.16, 1.0, smoothstep( -0.15, 1.5, gap ) );
+    vec3 face = L / vec3( 2.047, 1.753, 1.689 );                       // how much light this patch of road gives back
+    L *= skyShare * open + ( 1.0 - skyShare ) * getShadowMask();
+    if ( beam > 0.0 ) {
+      float b = 0.0;
+      for ( int i = 0; i < 2; i ++ ) {
+        float s = i == 0 ? 1.0 : -1.0; vec3 at = vec3( -3.17, 0.86, 0.74 * s );
+        b += lamp( at, vec3( -18.95, 0.0, 1.2 * s ), 70.0, 0.88 ) + lamp( at, vec3( -7.95, 0.0, 1.7 * s ), 14.0, 0.30 );
+      }
+      L += beam * face * b * vec3( 1.0, 0.95, 0.88 ) * smoothstep( 0.5, 3.0, -3.0 - vRoad.x );
+    }
+  }
+  gl_FragColor = vec4( L, 1.0 );`);
+  };
+  const mesh = new THREE.Mesh(shell(), mat), banks = new THREE.Mesh(verges(), mat);
+  mesh.add(banks);
+  mesh.receiveShadow = banks.receiveShadow = true;
+  mesh.visible = false;
+  scene.add(mesh);
+  return { mesh, env, uniforms };
+}
+
+const RENDER = { "Paint": [[0.004, 0.036, 0.195], 0.72, 0.34], "Amber lamp": [[0.40, 0.115, 0], 0, 0.25], "Black plastic": [[0.0095, 0.0098, 0.0105], 0, 0.6], "Tyre rubber": [[0.015, 0.015, 0.0155], 0, 0.8] };
+function dress(out) {                                          // low sun washes the studio colours out, so the road uses the ones from the renders
+  const done = new Set();
+  model?.traverse((o) => {
+    const m = o.userData.solid;
+    if (!m || done.has(m)) return;
+    done.add(m);
+    const name = Object.keys(RENDER).find((k) => m.name.startsWith(k));
+    if (!name) return;
+    const was = m.userData.was ??= [m.color.toArray(), m.metalness, m.roughness], [c, metal, rough] = out ? RENDER[name] : was;
+    m.color.fromArray(c);
+    m.metalness = metal;
+    m.roughness = rough;
+    if (name === "Paint" && m.clearcoat) m.clearcoatRoughness = out ? 0.012 : 0.03;
+  });
+  shining.forEach((m) => m.dispose());                         // made again from the new colours
+  shining.clear();
+}
+
+let asked = 0;
+async function setPlace(next) {
+  const mine = ++asked;
+  if (next !== "studio" && !road) {
+    const was = note.textContent;
+    note.textContent = "Loading the road…";
+    try { road = await loadRoad(); note.textContent = was; } catch (err) { console.error(err); note.textContent = "The road could not be loaded."; return; }
+    if (mine !== asked) return;
+  }
+  place = next;
+  const out = next !== "studio";
+  if (road) road.mesh.visible = out;
+  ground.visible = !out;
+  below.visible = !out;
+  if (out) {
+    const { turn, exposure } = PLACES[next], az = (SUN.heading - turn) * RAD, el = SUN.height * RAD, top = Math.max(...SUN.colour);
+    sun.position.set(Math.cos(az) * Math.cos(el), Math.sin(el), -Math.sin(az) * Math.cos(el)).multiplyScalar(14);
+    sun.color.setRGB(...SUN.colour.map((v) => v / top));
+    sun.intensity = top;
+    road.uniforms.turn.value = turn * RAD;
+    scene.environment = road.env[next];
+    scene.environmentIntensity = 1;
+    renderer.toneMapping = THREE.CustomToneMapping;
+    renderer.toneMappingExposure = exposure;
+  } else {
+    sun.position.copy(studio.sun);
+    sun.color.copy(studio.colour);
+    sun.intensity = 2.2;
+    scene.environment = studio.env;
+    scene.environmentIntensity = 0.75;
+    renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    renderer.toneMappingExposure = 1.05;
+  }
+  dress(out);
+  if (next === "behind" && !lamps) setLamps(true);                       // as in the picture; the button turns them off
+  else if (model) setBody(mode);
+  Object.assign(sun.shadow.camera, { far: out ? 60 : 16 });              // a low sun throws the shadow a long way
+  sun.shadow.camera.updateProjectionMatrix();
+  renderer.shadowMap.needsUpdate = true;
+  for (const b of document.querySelectorAll("#place button")) b.setAttribute("aria-pressed", b.dataset.place === next);
+  redraw();
+}
+for (const b of document.querySelectorAll("#place button")) b.onclick = () => setPlace(b.dataset.place);
+
+// parts that belong to the frame, engine, axles, suspension and exhaust; everything else counts as bodywork
+const CHASSIS = /^(Axle|Ball joint|Band clamp|Body mount|Bolt|Brake|Bump stop|Catalytic|Coil|Cylinder head|Differential|Downpipe|Engine|Exhaust|Frame rail|Front (axle|cross|diff|drive|hanger|output|pinion|U-joint)|Fuel|Half shaft|Hanger|Hitch|Hub|Knuckle|Leaf|Line on|Lower arm|Muffler|Oil|Oxygen|Park brake|Pinion|Pipe|Rack|Rail hole|Rear (axle|brake|cross|drive|end|shock|U-joint)|Removable|Resonator|Shackle|Shock|Skid|Spare|Spring|Steering (arm|gear|motor|rack|shaft)|Sway|Tail lamp loom|Tailpipe|Tank|Tie rod|Transfer|Transmission (cross|pan|rib)|Transmission$|U-bolt|Upper arm|Wheel (front|rear|speed)|Y[ -])/;
+const GLASS = { Windscreen: 0.22, "Privacy glass": 0.62, "Lamp lens": 0.16, "Headlamp lens": 0.20, "Smoked clear lens": 0.42, "Tail lamp lens, red": 0.55, "Amber lens": 0.45 };
+const TINTED = { Windscreen: 0.5, "Privacy glass": 0.5, "Headlamp lens": 1.0, "Smoked clear lens": 0.9 };   // near-black glass, and how strongly it reflects
+const ROOF = /^(Cab upper|Windscreen|Pillar cover|Interior mirror|High brake lamp( housing| reflector)?|Cargo lamp|Aerial|(Front door|Rear door|Rear) glass)/;
+const body = [], frame = [], swaps = new Map();
+let model, mode = "solid", wire = false, lamps = false;
+function ghost(m) {
+  if (!swaps.has(m)) {
+    const g = new THREE.MeshStandardMaterial({ color: m.color, roughness: 0.5, transparent: true, opacity: 0.13, depthWrite: false });
+    swaps.set(m, g);
+  }
+  return swaps.get(m);
+}
+// wireframe: the triangles as thin lines over a dark fill that hides the far side; with See-through the fill goes too
+const LINES = {
+  body: new THREE.MeshBasicMaterial({ color: 0x9cc6f2, wireframe: true, transparent: true, opacity: 0.38, depthWrite: false }),
+  frame: new THREE.MeshBasicMaterial({ color: 0xf0b878, wireframe: true, transparent: true, opacity: 0.38, depthWrite: false }),
+};
+const FILL = new THREE.MeshBasicMaterial({ color: 0x141a21, polygonOffset: true, polygonOffsetFactor: 1, polygonOffsetUnits: 1 });
+const fill = (o) => o.userData.glass ? ghost(o.userData.solid) : FILL;
+function mesh(o, lines) {
+  let w = o.userData.lines;
+  if (wire && !w) {                                            // made the first time they are needed
+    w = o.userData.lines = new THREE.Mesh(o.geometry, lines);
+    w.raycast = () => {};
+    o.add(w);
+  }
+  if (w) w.visible = wire;
+}
+// headlights and tail lamps: parts that shine, a soft halo at each lamp, and light on the road (drawn by the road itself)
+const GLOW = { "Headlamp LED": [1, 0.95, 0.88, 60], "Headlamp reflector": [1, 0.95, 0.88, 26], "Fog lamp LED": [1, 0.95, 0.88, 40], "Running light": [1, 0.26, 0, 0.5], "Side marker reflector": [1, 0.26, 0, 0.4],
+  "Tail lamp reflector": [1, 0.006, 0.004, 7], "Tail lamp top strip": [1, 0.006, 0.004, 1.6], "Tail lamp inner strip": [1, 0.006, 0.004, 5], "Rear side marker": [1, 0.01, 0.006, 1.2], "Plate lamp reflector": [1, 0.93, 0.82, 6] };
+// turn signals: the same lamps, brighter, on one side or both; the mirrors' clear lenses only show colour while they flash
+const AMBER = [1, 0.20, 0], FLASH = { "Running light": [...AMBER, 2.2], "Side marker reflector": [...AMBER, 1.8], "Mirror indicator reflector": [...AMBER, 2.4], "Mirror indicator flute": [...AMBER, 1.6], "Mirror indicator LED": [1, 0.32, 0.02, 5],
+  "Tail lamp reflector": [1, 0.012, 0.006, 22], "Tail lamp inner strip": [1, 0.012, 0.006, 16] };
+let signal = "", flash = false, flashFrom = 0;                  // "left" is the driver's side
+const signals = (side) => signal === "both" || signal === side;
+const rearMarker = (o) => o.userData.label === "Side marker reflector" && o.userData.solid.name.startsWith("Reverse");
+const shining = new Map();
+function lit(o) {
+  const m = o.userData.solid, now = flash && o.userData.side && signals(o.userData.side);
+  const g = now ? FLASH[o.userData.label] : lamps && GLOW[rearMarker(o) ? "Rear side marker" : o.userData.label];
+  if (!g) return m;
+  const key = (now ? "flash " : "") + o.userData.label + m.uuid;
+  if (!shining.has(key)) {
+    const n = m.clone();
+    n.emissive = new THREE.Color(g[0], g[1], g[2]);
+    n.emissiveIntensity = g[3];
+    if (now && g[1] > 0.1) { n.color.setRGB(0.20, 0.035, 0); n.metalness = 0; }
+    if (g[1] < 0.02) { n.color.setRGB(0.16, 0.001, 0.002); n.metalness = 0; }          // red all through: a grey base would wash it out
+    if (o.userData.label === "Headlamp reflector") n.onBeforeCompile = (s) => {      // facets that face forwards are brightest
+      s.fragmentShader = s.fragmentShader.replace("#include <emissivemap_fragment>",
+        "#include <emissivemap_fragment>\n totalEmissiveRadiance *= 0.10 + pow( max( dot( inverseTransformDirection( normal, viewMatrix ), vec3( -0.94, 0.34, 0.0 ) ), 0.0 ), 5.0 );");
+    };
+    shining.set(key, n);
+  }
+  return shining.get(key);
+}
+const halos = [];
+{
+  const c = document.createElement("canvas").getContext("2d");
+  c.canvas.width = c.canvas.height = 256;
+  const g = c.createRadialGradient(128, 128, 0, 128, 128, 128);
+  for (let i = 0; i <= 16; i++) g.addColorStop(i / 16, `rgba(255,255,255,${(1 - i / 16) ** 3})`);
+  c.fillStyle = g;
+  c.fillRect(0, 0, 256, 256);
+  const map = new THREE.CanvasTexture(c.canvas), WARM = 0xfff7ea, RED = 0xff1408, ORANGE = 0xff7a10;
+  for (const sd of [1, -1]) for (const [x, y, z, size, k, color, end, out] of [[0.25, 1.058, 0.785, 1.5, 0.36, WARM, -1], [0.23, 0.892, 0.770, 1.5, 0.36, WARM, -1], [0.12, 0.566, 0.746, 0.6, 0.5, WARM, -1], [5.78, 1.14, 0.955, 0.95, 0.42, RED, 1],
+    [0.25, 0.975, 0.785, 1.1, 0.42, ORANGE, -1, 0.35], [1.93, 1.345, 1.20, 0.42, 0.55, ORANGE, -0.55, 0.85], [5.78, 1.14, 0.955, 1.25, 0.55, RED, 1, 0.2]]) {
+    const s = new THREE.Sprite(new THREE.SpriteMaterial({ map, color, blending: THREE.AdditiveBlending, depthWrite: false, toneMapped: false, transparent: true }));
+    s.userData = { at: new THREE.Vector3(x - 2.95, y, sd * z), k, way: new THREE.Vector3(end, 0, sd * (out || 0)), signal: out ? (sd > 0 ? "left" : "right") : "" };
+    s.scale.setScalar(size);
+    s.renderOrder = 5;
+    s.raycast = () => {};
+    s.visible = false;
+    scene.add(s);
+    halos.push(s);
+  }
+}
+const toEye = new THREE.Vector3();
+function aimHalos() {                                          // each seen from its own end of the truck, and just clear of the bodywork
+  for (const s of halos) {
+    toEye.copy(camera.position).sub(s.userData.at);
+    const far = toEye.length();
+    toEye.divideScalar(far);
+    const face = Math.min(1, Math.max(0, (toEye.dot(s.userData.way) - 0.05) / 0.75));
+    s.position.copy(s.userData.at).addScaledVector(toEye, Math.min(0.45, far * 0.4));
+    s.material.opacity = s.userData.k * face;
+    s.visible = (s.userData.signal ? flash && signals(s.userData.signal) : lamps) && !wire && mode !== "off" && face > 0;
+  }
+}
+function setLamps(on) {
+  lamps = on;
+  $("#lamps").setAttribute("aria-pressed", on);
+  if (road) road.uniforms.beam.value = on ? 1 : 0;
+  if (model) setBody(mode);
+}
+$("#lamps").onclick = () => setLamps(!lamps);
+function setFlash(on) {                                        // one half of a blink: only the signal lamps change
+  flash = on;
+  if (model && !wire && mode !== "ghost") for (const o of body) if (o.userData.side) o.material = lit(o);
+  dirty = Math.max(dirty, 2);
+}
+function setSignal(next) {
+  signal = next;
+  flashFrom = performance.now();
+  for (const b of document.querySelectorAll("#signal button")) b.setAttribute("aria-pressed", b.dataset.signal === signal);
+  setFlash(!!signal);
+  redraw();
+}
+for (const b of document.querySelectorAll("#signal button")) b.onclick = () => setSignal(signal === b.dataset.signal ? "" : b.dataset.signal);
+
+function setBody(next) {
+  mode = next;
+  for (const o of body) {
+    o.visible = mode !== "off" && !(mode === "roof" && ROOF.test(o.userData.label));
+    o.material = mode === "ghost" ? ghost(o.userData.solid) : wire ? fill(o) : lit(o);
+    o.castShadow = (mode === "solid" || mode === "roof") && !o.userData.glass;
+  }
+  for (const o of frame) o.material = wire ? fill(o) : o.userData.solid;
+  for (const [list, lines] of [[body, LINES.body], [frame, LINES.frame]]) for (const o of list) mesh(o, lines);
+  $("#wire").setAttribute("aria-pressed", wire);
+  for (const b of document.querySelectorAll("#body button")) b.setAttribute("aria-pressed", b.dataset.mode === mode);
+  renderer.shadowMap.needsUpdate = true;
+  redraw();
+}
+for (const b of document.querySelectorAll("#body button")) b.onclick = () => setBody(b.dataset.mode);
+function setSpin(on) {
+  controls.autoRotate = on;
+  $("#spin").setAttribute("aria-pressed", on);
+}
+$("#wire").onclick = () => { wire = !wire; setBody(mode); };
+$("#spin").onclick = () => { tween = null; setSpin(!controls.autoRotate); };
+
+// on this Mac the page follows new builds and can ask Blender for a live render; the published copy does neither
+const LOCAL = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+const FILE = LOCAL ? "../ford-f150.glb" : "./ford-f150.glb";
+if (!LOCAL) $("#shoot").parentElement.remove();
+let stamp = null, busy = false;
+async function version() {
+  const r = await fetch(FILE, { method: "HEAD", cache: "no-store" });
+  return r.ok ? r.headers.get("last-modified") + r.headers.get("content-length") : null;
+}
+function prepare(root) {
+  const parts = [], chassis = [];
+  root.position.x = -MID;
+  wheels.length = 0;
+  root.traverse((o) => {
+    if (/^Wheel[_ ](front|rear)[_ ][LR]$/.test(o.userData.name || o.name)) { o.userData.rest = o.quaternion.clone(); wheels.push(o); }
+    if (!o.isMesh) return;
+    const label = (o.userData.name || (o.parent !== root && o.parent?.userData.name) || o.name).replace(/_/g, " ").replace(/\.\d{3}$/, "").replace(/ L$/, "").trim();
+    const m = o.material;
+    o.userData.label = label;
+    o.userData.solid = m;
+    if (label in FLASH && !rearMarker(o)) o.userData.side = new THREE.Box3().setFromObject(o).getCenter(new THREE.Vector3()).z > 0 ? "left" : "right";
+    if (m.name in GLASS) {                                     // plain transparency: much lighter than true refraction
+      m.transmission = 0;
+      m.transparent = true;
+      m.opacity = GLASS[m.name];
+      m.depthWrite = false;
+      if (m.name === "Amber lens") m.color.setRGB(0.42, 0.055, 0.001);
+      if (m.name in TINTED) { m.color.setRGB(0.01, 0.012, 0.014); m.envMapIntensity = TINTED[m.name]; }
+    }
+    o.userData.glass = m.name in GLASS;
+    o.castShadow = !o.userData.glass;
+    o.receiveShadow = true;
+    (CHASSIS.test(label) ? chassis : parts).push(o);
+  });
+  return [parts, chassis];
+}
+async function load() {
+  busy = true;
+  try {
+    const seen = LOCAL ? await version() : null;
+    const g = await new GLTFLoader().loadAsync(LOCAL ? FILE + "?" + encodeURIComponent(seen) : FILE, (e) => {
+      if (!model && e.lengthComputable) loadBox.textContent = `Loading the truck… ${Math.round(100 * e.loaded / e.total)}%`;
+    });
+    const [parts, chassis] = prepare(g.scene), again = !!model;
+    if (again) {
+      scene.remove(model);
+      model.traverse((o) => { if (o.isMesh) { o.geometry.dispose(); o.userData.solid?.dispose(); } });
+      swaps.forEach((m) => m.dispose());
+      swaps.clear();
+      shining.forEach((m) => m.dispose());
+      shining.clear();
+    }
+    model = g.scene;
+    body.length = 0;
+    body.push(...parts);
+    frame.length = 0;
+    frame.push(...chassis);
+    scene.add(model);
+    stamp = seen;
+    dress(place !== "studio");
+    setRoll(roll);
+    setBody(mode);
+    loadBox.className = "done";
+    if (again) note.textContent = "Updated to the new version, " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+    window.viewer = { scene, model, body, camera, controls, renderer, go, setBody, setPlace, setLamps, setSignal, get roll() { return roll; } };
+  } catch (err) {
+    if (!model) loadBox.textContent = LOCAL || !location.hostname ? "The model could not be loaded. Open this page through the local server, not by double-clicking the file." : "The truck could not be loaded. Reload the page to try again.";
+    console.error(err);
+  }
+  busy = false;
+}
+load();
+if (LOCAL) setInterval(async () => {                           // pick up a new build without losing the camera angle
+  if (busy || !model) return;
+  const now = await version().catch(() => null);
+  if (now && now !== stamp && !busy) load();
+}, 2000);
+
+const ray = new THREE.Raycaster();
+function hit(e) {
+  if (!model) return null;
+  const r = canvas.getBoundingClientRect();
+  ray.setFromCamera(new THREE.Vector2((e.clientX - r.left) / r.width * 2 - 1, 1 - (e.clientY - r.top) / r.height * 2), camera);
+  return ray.intersectObject(model, true).find((h) => h.object.visible && !h.object.userData.glass
+    && !(mode === "ghost" && body.includes(h.object))) || null;
+}
+let down = null;
+canvas.addEventListener("pointerdown", (e) => { down = [e.clientX, e.clientY]; tween = null; if (want) { want = false; drop(); } });
+canvas.addEventListener("click", (e) => {
+  if (!down || Math.hypot(e.clientX - down[0], e.clientY - down[1]) > 4) return;
+  const h = hit(e);
+  const b = document.createElement("b");
+  b.textContent = h ? h.object.userData.label : "";
+  note.replaceChildren(b);
+});
+canvas.addEventListener("dblclick", (e) => {
+  const h = hit(e);
+  if (!h) return;
+  const off = camera.position.clone().sub(controls.target);
+  const s = new THREE.Spherical().setFromVector3(off), to = s.clone();
+  to.radius = Math.min(s.radius, 3.2);
+  tween = { from: s, to, t0: controls.target.clone(), t1: h.point.clone(), start: performance.now(), ms: 500 };
+});
+controls.addEventListener("change", () => redraw());
+
+// zooming: note it here, and the drawing loop below works out how far to roll
+canvas.addEventListener("wheel", () => { zoomed = true; if (want) { want = false; drop(); } }, { passive: true });
+canvas.addEventListener("touchmove", (e) => { if (e.touches.length > 1) zoomed = true; }, { passive: true });
+
+// ---- live render: the button has Blender (live.py) render the view on screen; the picture fades in, sharpens, and goes when the view changes
+const LIVE = "http://localhost:8766", photo = $("#photo"), live = $("#live"), wait = (ms) => new Promise((r) => setTimeout(r, ms));
+let want = false, active = false, turnNo = 0, showing = null, stirred = 0;
+function drop(text = "") {
+  active = false;
+  photo.classList.add("cut");
+  photo.classList.remove("on");
+  live.textContent = text;
+  $("#shoot")?.setAttribute("aria-pressed", false);
+}
+function stir() {                                              // the view changed: back to the instant view
+  stirred = performance.now();
+  if (want) return;
+  if (active) fetch(LIVE + "/stop", { method: "POST" }).catch(() => {});
+  turnNo++;
+  if (active || live.textContent) drop();
+}
+async function begin(view, mine) {                             // Blender needs a few seconds to start again after a new build of the truck
+  for (let n = 0; ; n++) {
+    try {
+      const r = await fetch(LIVE + "/view", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(view) });
+      if (!r.ok) throw new Error("live render: " + r.status);
+      return await r.json();
+    } catch (err) {
+      if (n >= 14 || mine !== turnNo) throw err;
+      live.textContent = "Waiting for Blender…";
+      await wait(1000);
+      if (mine !== turnNo) throw err;
+    }
+  }
+}
+async function shoot() {
+  const mine = ++turnNo, e = camera.matrixWorld.elements;
+  active = true;
+  let k = Math.min(devicePixelRatio, 2);
+  k *= Math.min(1, Math.sqrt(2.2e6 / (innerWidth * innerHeight * k * k)));
+  const hidden = mode === "solid" ? [] : [...new Set(body.filter((o) => !o.visible).map((o) => o.userData.label))];
+  const view = { at: camera.position.toArray(), axes: [e[0], e[1], e[2], e[4], e[5], e[6], e[8], e[9], e[10]], fov: camera.fov,
+    w: Math.round(innerWidth * k), h: Math.round(innerHeight * k), place, lamps, signal, hidden, roll, slide, layby };
+  try {
+    const { job, passes } = await begin(view, mine);
+    if (mine !== turnNo) return;
+    live.textContent = "Rendering…";
+    for (let n = 0; n < passes && mine === turnNo;) {
+      const f = await fetch(`${LIVE}/frame?job=${job}&after=${n}`);
+      if (mine !== turnNo) return;
+      if (f.headers.get("X-Gone")) { drop("Another window started a render"); return; }
+      if (f.status === 204) continue;
+      if (!f.ok) throw new Error("live render: " + f.status);
+      n = +f.headers.get("X-Pass");
+      const url = URL.createObjectURL(await f.blob()), pre = new Image();
+      pre.src = url;
+      await pre.decode();
+      if (mine !== turnNo) { URL.revokeObjectURL(url); return; }
+      photo.src = url;
+      await photo.decode().catch(() => {});
+      if (showing) URL.revokeObjectURL(showing);
+      showing = url;
+      if (mine !== turnNo) return;
+      photo.classList.remove("cut");
+      photo.classList.add("on");
+      live.textContent = n < passes ? `Live render, sharpening ${n} of ${passes}` : "Live render, finished";
+    }
+  } catch (err) {
+    if (mine === turnNo) drop("Blender's live renderer isn't running");
+  }
+}
+if (LOCAL) $("#shoot").onclick = () => {
+  if (want || active) { want = false; stir(); drop(); return; }                            // pressed again: back to the instant view
+  if (wire || mode === "ghost") { live.textContent = "Live render needs Wireframe and See-through off"; return; }
+  setSpin(false);
+  want = true;                                                 // starts as soon as the view has come to rest
+  live.textContent = "Rendering…";
+  $("#shoot").setAttribute("aria-pressed", true);
+};
+
+let first = true;
+function size() {
+  renderer.setSize(innerWidth, innerHeight, false);
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  if (first) { first = false; camera.position.set(-9, 2.5, -6); go("Front", true); }
+  redraw();
+}
+addEventListener("resize", size);
+size();
+renderer.setAnimationLoop((now) => {
+  if (tween) {
+    const k = tween.ms ? Math.min(1, (now - tween.start) / tween.ms) : 1, q = k * k * (3 - 2 * k), { from: a, to: b } = tween;
+    controls.target.lerpVectors(tween.t0, tween.t1, Math.max(0, q));
+    if (tween.f1) { camera.fov = tween.f0 + (tween.f1 - tween.f0) * q; camera.updateProjectionMatrix(); }
+    const s = new THREE.Spherical(a.radius + (b.radius - a.radius) * q, a.phi + (b.phi - a.phi) * q, a.theta + (b.theta - a.theta) * q).makeSafe();
+    camera.position.setFromSpherical(s).add(controls.target);
+    if (k >= 1) tween = null;
+    redraw();
+  }
+  controls.update();
+  const gap = camera.position.distanceTo(controls.target);
+  if (!tween && !calm.matches && apart && zoomed) rollTo = Math.min(FURTHEST, Math.max(-FURTHEST, rollTo + PER_ZOOM * Math.log(apart / gap)));
+  apart = gap;
+  zoomed = false;
+  if (roll !== rollTo) {
+    const left = rollTo - roll;
+    if (Math.abs(left) < 0.002) { setRoll(rollTo); renderer.shadowMap.needsUpdate = true; } else setRoll(roll + left * (calm.matches ? 1 : 0.12));
+  }
+  if (want && model && !busy && !tween && fade === 1 && roll === rollTo && performance.now() - stirred > 150) { want = false; shoot(); }
+  if (wire && dirty > 0) {                                     // thinner lines from further away, or they merge into solid colour
+    const span = camera.position.distanceTo(controls.target) * Math.tan(camera.fov * Math.PI / 360);
+    const k = Math.min(0.42, Math.max(0.03, 0.10 / span));
+    LINES.frame.opacity = k;
+    LINES.body.opacity = mode === "ghost" ? k * 0.4 : k;
+  }
+  if (road?.mesh.visible) {
+    const side = Math.sign(camera.position.x);
+    if (Math.abs(camera.position.x) > 1.5 && side !== Math.sign(slide) && fade === 1) { slide = side * SLIDE; fade = calm.matches ? 0.999 : 0; }
+    if (fade < 1) { fade = Math.min(1, fade + 0.04); redraw(); }
+    const t = Math.min(1, Math.max(0, (Math.abs(camera.position.z) - 5) / 2.5));
+    layby = t * t * (3 - 2 * t) * Math.sign(camera.position.z);
+    road.uniforms.layby.value = layby;
+    road.uniforms.slide.value = slide;
+    road.uniforms.fade.value = fade * fade * (3 - 2 * fade);
+  }
+  if (signal) {                                                // about 85 blinks a minute, as on the truck; steady for people who ask for less motion
+    const on = calm.matches || (now - flashFrom) % 700 < 380;
+    if (on !== flash) setFlash(on);
+  }
+  if (dirty > 0) { dirty--; aimHalos(); renderer.render(scene, camera); }   // nothing is drawn while the view is still
+});
+</script>
+</body>
+</html>
